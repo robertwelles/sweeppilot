@@ -7,6 +7,10 @@ under the next name in your test procedure, and SweepPilot reads out the next
 step. No clicking, no Save dialog, no typing file names, so your hands stay on
 the fixture.
 
+![SweepPilot during a 25-step turntable procedure: current step, sweep button, live S21/S11 against the previous sweep, and the plan with saved files](docs/sweeppilot-main.png)
+
+<p align="center"><img src="docs/how-it-works.svg" alt="Procedure to plan to voice command to NanoVNA-Saver engine to saved Touchstone file" width="100%"></p>
+
 SweepPilot is built on the engine of [NanoVNA-Saver](https://github.com/NanoVNA-Saver/nanovna-saver)
 v0.7.3. It uses the same device drivers, sweep worker, calibration and Touchstone
 writer, so its measurements are the same as NanoVNA-Saver's. What it adds is
