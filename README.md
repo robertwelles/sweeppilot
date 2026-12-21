@@ -1,3 +1,8 @@
+[![tests](../../actions/workflows/tests.yml/badge.svg)](../../actions/workflows/tests.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-green)
+![Platform: Windows | Linux | macOS](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+
 # SweepPilot
 
 **Hands-free, procedure-driven sweeping for NanoVNA-family vector network analyzers.**
