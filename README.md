@@ -154,6 +154,10 @@ examples/     sample procedure
 - **Space does nothing**: the cursor is in a text box; click the step card or the plan table.
 - Log file: `%APPDATA%\SweepPilot\sweeppilot.log` (Windows) or `~/.local/share/SweepPilot/sweeppilot.log`.
 
+## Author
+
+SweepPilot is written by [robertwelles](https://github.com/robertwelles).
+
 ## License
 
 GPL-3.0, because it includes NanoVNA-Saver (GPL-3.0, © Rune B. Broberg and the
