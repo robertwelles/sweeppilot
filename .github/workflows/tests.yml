@@ -15,9 +15,13 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Procedure parsing and voice phrases
         run: python tests/test_plan.py
+      - name: Limits, readings and procedure settings
+        run: python tests/test_measure.py
       - name: Engine against a fake LiteVNA-64
         run: python tests/test_engine.py
       - name: Full window through a 25-step plan
         run: python tests/test_gui.py
       - name: Bench pictures
         run: python tests/test_images.py
+      - name: Guided calibration, limits, report and demo mode
+        run: python tests/test_workflow.py
