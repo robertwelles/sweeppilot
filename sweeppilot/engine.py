@@ -179,6 +179,16 @@ class Engine(QObject):
         self.connected.emit(info)
         return info
 
+    def connect_demo(self) -> str:
+        """Use the simulated VNA instead of a serial port."""
+        from .demo import DemoPort, DemoVNA
+
+        self.interface = DemoPort()
+        self.app.vna = DemoVNA(self.interface)
+        info = self.device_info()
+        self.connected.emit(info)
+        return info
+
     def device_info(self) -> str:
         vna = self.app.vna
         if not vna:

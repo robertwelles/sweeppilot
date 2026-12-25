@@ -16,6 +16,10 @@ Understands markdown procedure tables (hand-written or AI-generated), e.g.
 * Notes like ``r135a (saved as `135a`)`` keep the planned name (r135a).
 * A heading or bold line above a table ("**Part B, piece 2S-A:**") becomes the
   group label shown with each step.
+* A Limit / Limits / Pass if / Spec column holds pass/fail limits for every
+  sweep in that row, e.g. ``S11 < -10 dB @ 2.4-2.5 GHz`` (see measure.py).
+* Under a "Settings" heading, or on a line starting "Settings:", the range,
+  points, segments, averaging and .cal file are read (see parse_settings).
 
 Anything without a table is read as one sweep per line:
 ``name``, ``name - what to do``, ``3. name: what to do`` or ``name<TAB>what``.
@@ -25,8 +29,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .measure import parse_limits, parse_range
+
 FILE_HEADERS = {"file", "files", "save as", "saved as", "filename", "file name",
                 "name", "save", "save to", "output"}
+LIMIT_HEADERS = {"limit", "limits", "pass if", "spec", "specs"}
 NUMBER_HEADERS = {"#", "no", "no.", "step", "n", "sweep", "sweep #"}
 PLAIN_HEADERS = {"what to do", "in the pocket", "action", "do", "setup", "what",
                  "instruction", "instructions", "description", "piece", "on the stand"}
@@ -44,6 +51,9 @@ class Step:
     saved_path: str = ""
     saved_at: str = ""
     message: str = ""
+    limits: str = ""
+    verdict: str = ""  # pass | fail | unchecked, "" when there are no limits
+    readings: str = ""
 
     def spoken(self) -> str:
         return speakable(self.description or self.name)
@@ -56,6 +66,7 @@ class Plan:
     source: str = ""
     # file-name-like `names` mentioned in prose outside the tables
     mentioned: list[str] = field(default_factory=list)
+    settings: dict = field(default_factory=dict)
 
 
 def speakable(text: str) -> str:
@@ -133,23 +144,26 @@ def _table_steps(header: list[str], rows: list[list[str]], group: str,
     file_cols = [i for i, h in enumerate(low) if h in FILE_HEADERS]
     if not file_cols:
         return []
+    limit_cols = [i for i, h in enumerate(low) if h in LIMIT_HEADERS]
+    not_text = {i for i, h in enumerate(low) if h in NUMBER_HEADERS} | set(limit_cols)
     steps: list[Step] = []
     for row in rows:
         cells = row + [""] * (len(hdr) - len(row))
+        limits = "; ".join(filter(None, (_clean(cells[i]) for i in limit_cols)))
         prev = -1
         for k, fc in enumerate(file_cols):
             names = _names(cells[fc])
             if not names:
                 prev = fc
                 continue
-            seg = [i for i in range(prev + 1, fc) if low[i] not in NUMBER_HEADERS]
+            seg = [i for i in range(prev + 1, fc) if i not in not_text]
             if k == 0:
-                seg = [i for i in range(0, fc) if low[i] not in NUMBER_HEADERS]
+                seg = [i for i in range(0, fc) if i not in not_text]
             n = len(names)
             lists = {i: _split_list(cells[i], n) for i in seg}
             last_fc = file_cols[-1]
             trailing = [(hdr[i], _clean(cells[i])) for i in range(last_fc + 1, len(hdr))
-                        if _clean(cells[i]) and low[i] not in NUMBER_HEADERS]
+                        if _clean(cells[i]) and i not in not_text]
             for j, name in enumerate(names):
                 pairs = []
                 for i in seg:
@@ -161,7 +175,8 @@ def _table_steps(header: list[str], rows: list[list[str]], group: str,
                 note = ""
                 if k == 0 and trailing:
                     note = "; ".join(f"{h}: {v}" for h, v in trailing)
-                steps.append(Step(name=name, description=desc, group=group, note=note))
+                steps.append(Step(name=name, description=desc, group=group, note=note,
+                                  limits=limits))
             prev = fc
     return steps
 
@@ -219,8 +234,48 @@ def parse_plan(text: str) -> Plan:
         plan.steps = _line_steps(lines)
     else:
         plan.mentioned = _prose_names(lines, {st.name.lower() for st in plan.steps})
+    plan.settings = parse_settings(text)
     _check(plan)
     return plan
+
+
+def parse_settings(text: str) -> dict:
+    """Sweep settings written in the procedure, using the app's setting names.
+
+    Only text under a heading that starts with "Settings" / "Sweep settings",
+    or on a line starting with those words, is read, so numbers elsewhere in
+    the procedure can't change the sweep.
+    """
+    chunks: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        s = line.strip().replace("**", "").replace("`", "")
+        if s.startswith("|"):
+            inside = False
+            continue
+        starts = re.match(r"(?:#+\s*)?(?:sweep\s+)?settings\b", s, re.I)
+        if s.startswith("#") or (line.strip().startswith("**") and not starts):
+            inside = bool(starts)
+        if starts or inside:
+            chunks.append(s)
+    body = "\n".join(chunks)
+    out: dict = {}
+    if rng := parse_range(body):
+        if rng[0] < rng[1]:
+            out["start_ghz"], out["stop_ghz"] = rng[0] / 1e9, rng[1] / 1e9
+    for key, before, after in (
+            ("points", r"points(?:\s*/\s*segment)?", r"points"),
+            ("segments", r"segments?", r"segments?"),
+            ("averages", r"averag(?:es|ing|e)", r"averages"),
+            ("discard", r"discard(?:\s+outliers)?", None)):
+        # "201 points" is read before "points 201", or "201 points, 3 averages" gives 3 points
+        m = re.search(rf"\b(\d+)\s*{after}\b", body, re.I) if after else None
+        m = m or re.search(rf"\b{before}\s*[:=]?\s*(\d+)\b", body, re.I)
+        if m and (int(m.group(1)) > 0 or key == "discard"):
+            out[key] = int(m.group(1))
+    if m := re.search(r"([^\s,;()]+\.cal)\b", body, re.I):
+        out["cal_file"] = m.group(1)
+    return out
 
 
 SKIP_EXT = re.compile(r"\.(py|cal|svg|png|zip|stl|md|txt|csv|npy|json|pdf|exe|bat)$", re.I)
@@ -255,6 +310,8 @@ def _check(plan: Plan) -> None:
     for n, st in enumerate(plan.steps, 1):
         if BAD_CHARS.search(st.name):
             plan.warnings.append(f"Step {n}: '{st.name}' has characters Windows can't use")
+        for part in parse_limits(st.limits)[1]:
+            plan.warnings.append(f"Step {n}: limit '{part}' was not understood and will not be checked")
         key = st.name.lower()  # Windows file names are case-insensitive
         if key in seen:
             plan.warnings.append(

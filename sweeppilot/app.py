@@ -12,8 +12,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPixmap
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox,
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
@@ -24,8 +24,11 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from .calibrate import STANDARDS, GuidedCal
 from .engine import Engine, SweepResult, db, rms_diff_db, same_raw, save_touchstone, unique_backup
+from .measure import Readings, check_limit, parse_limits, readings, verdict
 from .plan import Plan, Step, numbered_plan, parse_plan, speakable
+from .report import LOG_FILE, REPORT_FILE, SESSION_FILE, write_report
 from .speech import Speaker
 from .voice import VoiceListener, ensure_model, model_dir
 
@@ -53,8 +56,9 @@ DEFAULTS = {
     "last_port": "",
     "show_images": True,
 }
-SESSION_FILE = "_sweeppilot_session.json"
-LOG_FILE = "_sweeplog.csv"
+LOG_COLUMNS = ["time", "step", "file", "what_to_do", "group", "redo", "start_hz", "stop_hz",
+               "points", "segments", "averages", "discard", "calibration", "device", "sweep_s",
+               "change_vs_prev_db", "replaced_copy", "limits", "verdict", "readings"]
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 IMAGE_EXTS = (".png", ".jpg", ".jpeg")
@@ -121,6 +125,7 @@ class BenchImagePanel(QWidget):
         self._rescale()
 
 
+VERDICT_TEXT = {"pass": "PASS", "fail": "FAIL", "unchecked": "NOT CHECKED"}
 STATUS_COLORS = {"done": "#1f9d55", "skipped": "#b7791f", "failed": "#c53030",
                  "pending": "#4a5568"}
 
@@ -296,11 +301,16 @@ class ModelLoader(QThread):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, demo: bool = False) -> None:
         super().__init__()
-        self.setWindowTitle(f"SweepPilot {__version__}  —  NanoVNA-Saver engine")
+        self.demo = demo
+        self.setWindowTitle(f"SweepPilot {__version__}  —  "
+                            + ("DEMO, simulated VNA" if demo else "NanoVNA-Saver engine"))
         self.resize(1500, 950)
         self.s = load_settings()
+        if demo:  # own folder, and nothing is written back to the real settings
+            self.s.update(out_dir=str(HOME / "Documents" / "SweepPilot demo"), cal_file="",
+                          start_ghz=0.05, stop_ghz=0.9)
         self.engine = Engine()
         self.speaker = Speaker()
         self.speaker.enabled = bool(self.s["speak"])
@@ -311,7 +321,11 @@ class MainWindow(QMainWindow):
         self.steps: list[Step] = []
         self.cur = 0
         self.last_done: int | None = None
-        self.prev_res: SweepResult | None = None
+        self.prev_res: SweepResult | None = None  # last saved sweep
+        self.last_raw: SweepResult | None = None  # last sweep of any kind, for the stale check
+        self.last_readings: Readings | None = None
+        self.last_limits: list = []
+        self.cal: GuidedCal | None = None
         self.target: tuple[str, int | None, bool] | None = None  # (name, idx, redo)
         self.retry = 0
         self._countdown = QTimer(self)
@@ -420,8 +434,13 @@ class MainWindow(QMainWindow):
         hb = QHBoxLayout()
         b_cal = QPushButton("Load .cal…")
         b_cal.clicked.connect(self.pick_cal)
+        self.b_guided = QPushButton("Calibrate…")
+        self.b_guided.setToolTip("Measure short, open, load (and through) step by step with the "
+                                 "current sweep settings")
+        self.b_guided.clicked.connect(self.start_calibration)
         b_nocal = QPushButton("Clear")
         b_nocal.clicked.connect(self.clear_cal)
+        hb.addWidget(self.b_guided)
         hb.addWidget(b_cal)
         hb.addWidget(b_nocal)
         v2.addWidget(self.cal_label)
@@ -471,6 +490,8 @@ class MainWindow(QMainWindow):
             "<b>“sweep”</b> / “run sweep” — sweep &amp; save this step<br>"
             "<b>“redo”</b> — sweep the last step again<br>"
             "<b>“skip”</b> · <b>“go back”</b> · <b>“repeat”</b> · <b>“status”</b><br>"
+            "<b>“result”</b> — read out the last sweep<br>"
+            "<b>“calibrate”</b> — guided calibration<br>"
             "<b>“stop”</b> — cancel a sweep<br>"
             "<b>“pause listening”</b> / “resume listening”<br>"
             "Keys: <b>Space</b> sweep · <b>R</b> redo · <b>S</b> skip · <b>B</b> back · <b>Esc</b> stop")
@@ -559,12 +580,14 @@ class MainWindow(QMainWindow):
         for p in (self.p21, self.p11):
             p.showGrid(x=True, y=True, alpha=0.3)
             p.setLabel("bottom", "GHz")
+            p.getAxis("bottom").enableAutoSIPrefix(False)  # no "GHz (x0.001)"
             p.addLegend(offset=(5, 5))
             plots.addWidget(p)
         self.c21_prev = self.p21.plot(pen=pg.mkPen("#6b7280", width=1), name="previous")
         self.c21 = self.p21.plot(pen=pg.mkPen("#f59e0b", width=2), name="this sweep")
         self.c11_prev = self.p11.plot(pen=pg.mkPen("#6b7280", width=1), name="previous")
         self.c11 = self.p11.plot(pen=pg.mkPen("#38bdf8", width=2), name="this sweep")
+        self._limit_items: list = []
         plots_w = QWidget()
         plots_w.setLayout(plots)
         self.bench_win = BenchImagePanel()
@@ -615,6 +638,10 @@ class MainWindow(QMainWindow):
             b.clicked.connect(fn)
             hb2.addWidget(b)
         rv.addLayout(hb2)
+        b_report = QPushButton("Run report")
+        b_report.setToolTip(f"Write {REPORT_FILE} (all steps, limits and plots) and open it")
+        b_report.clicked.connect(self.open_report)
+        rv.addWidget(b_report)
         self.l_summary = QLabel("")
         self.l_summary.setWordWrap(True)
         rv.addWidget(self.l_summary)
@@ -629,7 +656,9 @@ class MainWindow(QMainWindow):
         cal = self.s.get("cal_file")
         if cal and Path(cal).exists():
             self.load_cal(cal, quiet=True)
-        if self.s["auto_connect"] and not self.engine.is_connected():
+        if self.demo:
+            self.engine.connect_demo()
+        elif self.s["auto_connect"] and not self.engine.is_connected():
             found = [self.port.itemData(i) for i in range(self.port.count()) if self.port.itemData(i)]
             if len(found) == 1:
                 self.connect_port()
@@ -663,6 +692,10 @@ class MainWindow(QMainWindow):
             self.refresh()
 
     # ------------------------------------------------------------ settings
+    def _persist(self) -> None:
+        if not self.demo:
+            save_settings(self.s)
+
     def _speak_toggled(self, on: bool) -> None:
         self.speaker.enabled = on
         self._settings_changed()
@@ -693,7 +726,7 @@ class MainWindow(QMainWindow):
         s["voice_conf"] = self.conf.value()
         if self.voice:
             self.voice.min_conf = s["voice_conf"]
-        save_settings(s)
+        self._persist()
         self._update_step_label()
         self._check_cal_range()
 
@@ -744,9 +777,6 @@ class MainWindow(QMainWindow):
         if sys.platform == "win32":
             os.startfile(str(p))  # noqa: S606
         else:
-            from PySide6.QtCore import QUrl
-            from PySide6.QtGui import QDesktopServices
-
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
 
     # --------------------------------------------------------- calibration
@@ -760,10 +790,11 @@ class MainWindow(QMainWindow):
     def load_cal(self, fn: str, quiet: bool = False) -> None:
         try:
             txt = self.engine.load_calibration(fn)
+            self.prev_res = None  # not comparable with sweeps under another calibration
             self.cal_label.setText("✔ " + txt)
             self.cal_label.setStyleSheet("color:#1f9d55")
             self.s["cal_file"] = fn
-            save_settings(self.s)
+            self._persist()
         except Exception as exc:  # noqa: BLE001
             self.cal_label.setText(f"Calibration failed: {exc}")
             self.cal_label.setStyleSheet("color:#c53030")
@@ -773,11 +804,93 @@ class MainWindow(QMainWindow):
 
     def clear_cal(self) -> None:
         self.engine.clear_calibration()
+        self.prev_res = None
         self.cal_label.setText("No calibration (raw data)")
         self.cal_label.setStyleSheet("color:#c53030")
         self.s["cal_file"] = ""
-        save_settings(self.s)
+        self._persist()
         self._check_cal_range()
+
+    def start_calibration(self) -> None:
+        if self.busy() or self.cal:
+            return
+        if not self.engine.is_connected():
+            self.speaker.say("The VNA is not connected.")
+            self.l_status.setText("⚠ VNA not connected.")
+            return
+        self.cal = GuidedCal()
+        self.l_status.setText("Calibrating with the current sweep settings. Esc / “stop” cancels.")
+        self.refresh()
+        self.announce(prefix="Calibration. ")
+
+    def _cal_command(self, cmd: str) -> None:
+        """What the commands do while a guided calibration is open."""
+        if self.busy():
+            if cmd == "stop":
+                self.stop_sweep()
+            elif cmd == "sweep":
+                self.speaker.say("Still sweeping.")
+        elif cmd == "sweep":
+            self.begin(self.cal.current.key, None, False)
+        elif cmd in ("redo", "back"):
+            self.cal.back()
+            self.refresh()
+            self.announce(prefix="Back. ")
+        elif cmd == "skip":
+            if not self.cal.skip():
+                self.speaker.say(f"The {self.cal.current.key} can't be skipped.")
+            else:
+                self._cal_next("Skipped. ")
+        elif cmd == "status":
+            self.speaker.say(f"Calibration, standard {self.cal.index + 1} of {len(STANDARDS)}.")
+        elif cmd == "repeat":
+            self.announce()
+        elif cmd == "stop":
+            self.cal = None
+            self.l_status.setText("Calibration cancelled, nothing changed.")
+            self.speaker.say("Calibration cancelled.", interrupt=True)
+            self.refresh()
+
+    def _cal_sweep_done(self, res: SweepResult) -> None:
+        name = self.cal.current.key
+        problem = self.cal.accept(res.raw11, res.raw21)
+        if problem:
+            self.speaker.beep("error")
+            self.l_status.setText(f"⚠ {name} not kept: {problem}.<br>Check it and sweep again. "
+                                  "If it is right, the next sweep will be kept.")
+            self.speaker.say(f"Not kept, {problem}. Check it and sweep again.", interrupt=True)
+            self.refresh()
+            return
+        self.speaker.beep("done")
+        self.l_status.setText(f"✔ {name} measured")
+        self._cal_next("Got it. ")
+
+    def _cal_next(self, prefix: str) -> None:
+        if not self.cal.done:
+            self.refresh()
+            self.announce(prefix=prefix)
+            return
+        guided, self.cal = self.cal, None
+        sw = self.engine.settings_dict()
+        try:
+            cal = guided.build(f"{sw['device']}, {sw['averages']} averages")
+            out = self.out_path()
+            out.mkdir(parents=True, exist_ok=True)
+            lo, hi = cal.dataset.freq_min() / 1e6, cal.dataset.freq_max() / 1e6
+            path = out / f"cal_{lo:g}-{hi:g}MHz_{time.strftime('%Y%m%d-%H%M%S')}.cal"
+            cal.save(str(path))
+        except (OSError, ValueError) as exc:
+            self.l_status.setText(f"⚠ Calibration not saved: {exc}")
+            self.speaker.say("The calibration could not be saved.")
+            self.refresh()
+            return
+        self.load_cal(str(path))
+        if self.engine.app.calibration.source != path.name:  # load_cal has shown the reason
+            self.refresh()
+            return
+        self.l_status.setText(f"✔ Calibration saved as <b>{path.name}</b> and in use")
+        self.refresh()
+        self.announce(prefix="Calibration saved and in use. ")
 
     # -------------------------------------------------------------- device
     def scan_ports(self) -> None:
@@ -804,6 +917,9 @@ class MainWindow(QMainWindow):
             self.connect_port()
 
     def connect_port(self) -> None:
+        if self.demo:
+            self.engine.connect_demo()
+            return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             iface = self.port.currentData()
@@ -814,7 +930,7 @@ class MainWindow(QMainWindow):
                 iface = Engine.interface_for_port(text)
             self.engine.connect_device(iface)
             self.s["last_port"] = iface.port
-            save_settings(self.s)
+            self._persist()
         except Exception as exc:  # noqa: BLE001
             logger.exception("connect")
             self.dev_label.setText(f"Connect failed: {exc}")
@@ -844,11 +960,11 @@ class MainWindow(QMainWindow):
             self.voice.stop()
             self.voice = None
             self.s["voice"] = False
-            save_settings(self.s)
+            self._persist()
             self._voice_ui("off")
         else:
             self.s["voice"] = True
-            save_settings(self.s)
+            self._persist()
             self.start_voice()
 
     def _voice_ui(self, state: str) -> None:
@@ -928,7 +1044,13 @@ class MainWindow(QMainWindow):
         return super().eventFilter(obj, ev)
 
     def command(self, cmd: str) -> None:
-        if cmd == "sweep":
+        if self.cal and cmd != "result":
+            self._cal_command(cmd)
+        elif cmd == "calibrate":
+            self.start_calibration()
+        elif cmd == "result":
+            self.say_result()
+        elif cmd == "sweep":
             self.sweep_current()
         elif cmd == "redo":
             self.redo_last()
@@ -943,6 +1065,15 @@ class MainWindow(QMainWindow):
             self.speaker.say(f"{done} of {len(self.steps)} done. " if self.steps else "No plan loaded. ")
         elif cmd == "stop":
             self.stop_sweep()
+
+    def say_result(self) -> None:
+        if not self.last_readings:
+            self.speaker.say("No sweep yet.")
+            return
+        text = self.last_readings.spoken()
+        for r in self.last_limits:
+            text += f" {r.status if r.status != 'unchecked' else 'Not checked'}: {r.spoken()}."
+        self.speaker.say(text, interrupt=True)
 
     def busy(self) -> bool:
         return (self.engine.is_sweeping() or self._countdown.isActive()
@@ -966,7 +1097,7 @@ class MainWindow(QMainWindow):
         if self.busy():
             return
         if self.last_done is None or not self.steps:
-            if self.prev_res and not self.steps and self._last_quick:
+            if not self.steps and self._last_quick:
                 self.begin(self._last_quick, None, True)
                 return
             self.speaker.say("Nothing to redo yet.")
@@ -1028,6 +1159,9 @@ class MainWindow(QMainWindow):
             return
         self.target = (name, idx, redo)
         self.retry = 0
+        if self.demo and self.engine.vna:
+            self.engine.vna.part = name if self.cal else "filter"
+            self.engine.vna.step = idx or 0
         delay = float(self.s["settle_s"])
         self.b_sweep.setEnabled(False)
         verb = "Redoing" if redo else "Sweeping"
@@ -1061,7 +1195,8 @@ class MainWindow(QMainWindow):
             return
         name, idx, redo = self.target
         # a known failure mode: the VNA hands back the previous sweep
-        if self.prev_res and same_raw(res.raw21, self.prev_res.raw21) and same_raw(res.raw11, self.prev_res.raw11):
+        last = self.last_raw
+        if last and same_raw(res.raw21, last.raw21) and same_raw(res.raw11, last.raw11):
             if self.retry < 1:
                 self.retry += 1
                 self.l_status.setText("Identical to the previous sweep — the VNA didn't sweep. Retrying…")
@@ -1069,8 +1204,12 @@ class MainWindow(QMainWindow):
                 return
             self.on_sweep_failed("the VNA returned exactly the previous sweep twice. Check the USB cable / power-cycle the VNA.")
             return
+        self.last_raw = res
         self.target = None
         self.b_sweep.setEnabled(True)
+        if self.cal:
+            self._cal_sweep_done(res)
+            return
         out = self.out_path()
         try:
             out.mkdir(parents=True, exist_ok=True)
@@ -1087,7 +1226,11 @@ class MainWindow(QMainWindow):
             self.on_sweep_failed(f"could not write the file: {exc}")
             return
         diff = rms_diff_db(res.s21, self.prev_res.s21) if self.prev_res else None
-        self.plot(res)
+        limits = parse_limits(self.steps[idx].limits)[0] if idx is not None else []
+        self.last_limits = [check_limit(lim, res.s11, res.s21) for lim in limits]
+        self.last_readings = readings(res.s11, res.s21)
+        result = verdict(self.last_limits)
+        self.plot(res, limits)
         self.prev_res = res
         stamp = time.strftime("%H:%M:%S")
         if idx is not None:
@@ -1096,30 +1239,45 @@ class MainWindow(QMainWindow):
             st.saved_path = str(path)
             st.saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
             st.message = f"{res.duration:.1f} s" + (" (redo)" if redo else "")
+            st.verdict = result
+            st.readings = str(self.last_readings)
             self.last_done = idx
             if not redo or idx == self.cur:
                 self.cur = self._next_index(idx)
         else:
             self._last_quick = name
-        self.write_log(name, idx, res, path, redo, backup, diff)
+        self.write_log(name, idx, res, path, redo, backup, diff, result)
         self.save_session()
-        mid = len(res.s21) // 2
-        msg = (f"✔ Saved <b>{path.name}</b> at {stamp} · {res.duration:.1f} s · "
-               f"S21 {db(res.s21[mid].z):.1f} dB @ {res.s21[mid].freq / 1e9:.2f} GHz")
+        msg = f"✔ Saved <b>{path.name}</b> at {stamp} · {res.duration:.1f} s · {self.last_readings}"
         if diff is not None:
             msg += f" · change vs previous sweep {diff:.1f} dB"
+        for lr in self.last_limits:
+            colour = {"pass": "#1f9d55", "fail": "#c53030"}.get(lr.status, "#b7791f")
+            msg += (f"<br><b style='color:{colour}'>{VERDICT_TEXT[lr.status]}</b> "
+                    + str(lr).replace("<", "&lt;"))
+        if result and not res.calibrated:
+            msg += "<br>⚠ Limits were checked on uncalibrated data"
         if backup:
             msg += f"<br>Old {path.name} kept in _replaced\\{backup.name}"
         self.l_status.setText(msg)
-        self.speaker.beep("done")
+        self.speaker.beep("error" if result == "fail" else "done")
         self.refresh()
         if self.steps and idx is not None:
+            said = ("Redone. " if redo else "Saved. ") + self._spoken_verdict(result)
             if all(s.status != "pending" for s in self.steps):
+                if result:
+                    self.speaker.say(said)
                 self.finish_report()
             else:
-                self.announce(prefix="Redone. " if redo else "Saved. ")
+                self.announce(prefix=said)
         else:
             self.speaker.say("Saved.")
+
+    def _spoken_verdict(self, result: str) -> str:
+        if result in ("", "pass"):
+            return "Pass. " if result else ""
+        bad = next(r for r in self.last_limits if r.status == result)
+        return f"{'Fail. ' if result == 'fail' else ''}{bad.spoken()}. "
 
     def _next_index(self, i: int) -> int:
         for j in range(i + 1, len(self.steps)):
@@ -1132,10 +1290,15 @@ class MainWindow(QMainWindow):
 
     def finish_report(self) -> None:
         missing = [s for s in self.steps if s.status != "done"]
+        flagged = [s for s in self.steps if s.status == "done" and s.verdict in ("fail", "unchecked")]
+        self.make_report()
         if not missing:
             text = f"All {len(self.steps)} sweeps saved."
+            if flagged:
+                text += (f" {len(flagged)} did not pass the limits: "
+                         + ", ".join(s.name for s in flagged) + ".")
             self.speaker.say(text)
-            self.l_summary.setText("✔ " + text + f" Log: {LOG_FILE}")
+            self.l_summary.setText(("⚠ " if flagged else "✔ ") + text + f" Log: {LOG_FILE}, report: {REPORT_FILE}")
             return
         names = ", ".join(s.name for s in missing)
         self.speaker.say(f"Finished, but {len(missing)} steps were not saved.")
@@ -1144,26 +1307,55 @@ class MainWindow(QMainWindow):
                                 f"{len(self.steps) - len(missing)} of {len(self.steps)} saved.\n\n"
                                 f"Not saved: {names}\n\nSelect a row and press Space to sweep it.")
 
+    def make_report(self) -> Path | None:
+        try:
+            return write_report(self.out_path())
+        except (OSError, ValueError) as exc:
+            logger.exception("report")
+            self.statusBar().showMessage(f"Report not written: {exc}")
+            return None
+
+    def open_report(self) -> None:
+        path = self.make_report()
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
     # ------------------------------------------------------------ logging
-    def write_log(self, name, idx, res: SweepResult, path: Path, redo, backup, diff) -> None:
+    @staticmethod
+    def _upgrade_log(f: Path) -> None:
+        """Give a log from an older version the current columns."""
+        with open(f, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+        if not rows or rows[0] == LOG_COLUMNS:
+            return
+        extra = LOG_COLUMNS[len(rows[0]):]
+        if rows[0] + extra != LOG_COLUMNS:
+            shutil.move(str(f), str(unique_backup(f)))  # not a log we know: keep it, start fresh
+            return
+        tmp = f.with_suffix(".tmp")
+        with open(tmp, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerows([LOG_COLUMNS] + [row + [""] * len(extra) for row in rows[1:]])
+        os.replace(tmp, f)
+
+    def write_log(self, name, idx, res: SweepResult, path: Path, redo, backup, diff, result) -> None:
         f = self.out_path() / LOG_FILE
-        new = not f.exists()
         st = self.steps[idx] if idx is not None else None
         try:
+            if f.exists():
+                self._upgrade_log(f)
+            new = not f.exists()
             with open(f, "a", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
                 if new:
-                    w.writerow(["time", "step", "file", "what_to_do", "group", "redo", "start_hz",
-                                "stop_hz", "points", "segments", "averages", "discard",
-                                "calibration", "device", "sweep_s", "change_vs_prev_db",
-                                "replaced_copy"])
+                    w.writerow(LOG_COLUMNS)
                 cfg = res.settings
                 w.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), (idx + 1) if idx is not None else "",
                             path.name, st.description if st else "", st.group if st else "",
                             "yes" if redo else "", cfg["start_hz"], cfg["stop_hz"], cfg["points"],
                             cfg["segments"], cfg["averages"], cfg["discard"], cfg["calibration"],
                             cfg["device"], f"{res.duration:.2f}",
-                            f"{diff:.1f}" if diff is not None else "", backup.name if backup else ""])
+                            f"{diff:.1f}" if diff is not None else "", backup.name if backup else "",
+                            st.limits if st else "", result, str(self.last_readings)])
         except OSError:
             logger.exception("log")
 
@@ -1212,13 +1404,59 @@ class MainWindow(QMainWindow):
         self.save_session()
         self.refresh()
         self.table.setFocus()
-        warn = list(plan.warnings)
+        warn = list(plan.warnings) + self._use_plan_settings(plan.settings)
         if existing:
             warn.append(f"{len(existing)} file(s) already exist in the folder and will be moved to "
                         f"_replaced when swept: " + ", ".join(existing[:12]) + ("…" if len(existing) > 12 else ""))
         if warn:
             QMessageBox.warning(self, "Plan loaded with warnings", "\n\n".join(warn))
         self.announce(prefix=f"Plan loaded, {len(self.steps)} sweeps. ")
+
+    def _use_plan_settings(self, want: dict) -> list[str]:
+        """Offer the sweep settings written in the procedure. Returns warnings."""
+        warn: list[str] = []
+        labels = {"start_ghz": "Start (GHz)", "stop_ghz": "Stop (GHz)", "points": "Points",
+                  "segments": "Segments", "averages": "Averages", "discard": "Discard outliers"}
+        # the spin boxes keep 6 decimals (1 kHz)
+        change = {k: v for k, v in want.items() if k in labels and round(v, 6) != round(self.s[k], 6)}
+        cal = None
+        if name := want.get("cal_file"):
+            if Path(self.s["cal_file"] or "").name.lower() != name.lower():
+                name = Path(name).name
+                near = [self.out_path() / name]
+                if self.s["cal_file"]:
+                    near.append(Path(self.s["cal_file"]).parent / name)
+                cal = next((p for p in near if p.is_file()), None)
+                if cal is None:
+                    warn.append(f"The procedure asks for calibration {name}, which is not loaded "
+                                "and not in the data folder.")
+        if not change and not cal:
+            return warn
+        lines = [f"{labels[k]}: {self.s[k]:g} → {v:g}" for k, v in change.items()]
+        if cal:
+            lines.append(f"Calibration: {Path(self.s['cal_file']).name or 'none'} → {cal.name}")
+        r = QMessageBox.question(self, "Use the procedure's settings?",
+                                 "The procedure gives other sweep settings:\n\n" + "\n".join(lines)
+                                 + "\n\nUse them?")
+        if r != QMessageBox.StandardButton.Yes:
+            return warn
+        boxes = {"start_ghz": self.start, "stop_ghz": self.stop, "segments": self.segments,
+                 "averages": self.averages, "discard": self.discard}
+        for k, v in change.items():
+            if k == "points":
+                i = self.points.findData(v)
+                if i < 0:
+                    warn.append(f"{v} points is not available on this VNA; "
+                                f"still using {self.points.currentText()}.")
+                else:
+                    self.points.setCurrentIndex(i)
+                continue
+            boxes[k].setValue(v)
+            if abs(boxes[k].value() - v) > 1e-6:
+                warn.append(f"{labels[k]} {v:g} is out of range; using {boxes[k].value():g}.")
+        if cal:
+            self.load_cal(str(cal))
+        return warn
 
     def clear_plan(self) -> None:
         if self.busy():
@@ -1294,6 +1532,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- display
     def announce(self, prefix: str = "", full: bool = False) -> None:
+        if self.cal:
+            self.speaker.say(prefix + speakable(self.cal.current.instruction) + ", then say sweep.",
+                             interrupt=True)
+            return
         if not self.steps:
             self.speaker.say(prefix + "No plan. Each sweep is saved with the next number.")
             return
@@ -1313,10 +1555,23 @@ class MainWindow(QMainWindow):
         self.b_sweep.setEnabled(connected and not self.busy())
         if not connected:
             self.b_sweep.setText("Connect the VNA to sweep")
+        elif self.cal:
+            self.b_sweep.setText(f"MEASURE {self.cal.current.key.upper()}   (Space / “sweep”)")
         else:
             self.b_sweep.setText("SWEEP && SAVE   (Space / “sweep”)")
+        self.b_guided.setEnabled(connected and not self.cal and not self.busy())
         n = len(self.steps)
-        if not n:
+        if self.cal:
+            std = self.cal.current
+            self.l_group.setText("Guided calibration")
+            self.l_count.setText(f"STANDARD {self.cal.index + 1} / {len(STANDARDS)}")
+            self.l_name.setText(std.key)
+            self.l_desc.setText(std.instruction)
+            self.l_note.setText({"isolation": "Skip (S) leaves out the leakage correction",
+                                 "through": "Skip (S) makes an S11-only calibration"}.get(std.key, ""))
+            self.l_next.setText("Next: " + STANDARDS[self.cal.index + 1].key
+                                if self.cal.index + 1 < len(STANDARDS) else "Last standard")
+        elif not n:
             self.l_group.setText("")
             self.l_count.setText("No plan — quick mode")
             self.l_name.setText(self.next_quick_name())
@@ -1338,7 +1593,8 @@ class MainWindow(QMainWindow):
             self.l_count.setText(f"STEP {self.cur + 1} / {n}{tag}")
             self.l_name.setText(st.name)
             self.l_desc.setText(st.description or "(no instructions)")
-            self.l_note.setText(st.note)
+            self.l_note.setText("\n".join(filter(None, (
+                st.note, f"Limits: {st.limits}" if st.limits else ""))))
             nxt = self._next_index(self.cur)
             if nxt < n and nxt != self.cur:
                 ns = self.steps[nxt]
@@ -1349,7 +1605,9 @@ class MainWindow(QMainWindow):
         self._refreshing_table = True
         self.table.setRowCount(n)
         for r, st in enumerate(self.steps):
-            vals = [str(r + 1), st.name, st.description, st.status + (f"  {st.message}" if st.message else "")]
+            result = VERDICT_TEXT.get(st.verdict, "") if st.status == "done" else ""
+            vals = [str(r + 1), st.name, st.description,
+                    "  ".join(filter(None, (st.status, st.message, result)))]
             for c, v in enumerate(vals):
                 it = self.table.item(r, c)
                 if it is None:
@@ -1360,11 +1618,12 @@ class MainWindow(QMainWindow):
                 if c in (1, 2):
                     flags |= Qt.ItemFlag.ItemIsEditable
                 it.setFlags(flags)
-                it.setToolTip(st.group if c != 3 else st.saved_path)
+                it.setToolTip(st.group if c != 3 else "\n".join(filter(None, (st.saved_path, st.readings))))
                 bg = QColor("#fef3c7") if r == self.cur else QColor(0, 0, 0, 0)
                 it.setBackground(bg)
                 if c == 3:
-                    it.setForeground(QColor(STATUS_COLORS.get(st.status, "#000")))
+                    it.setForeground(QColor(STATUS_COLORS["failed"] if result == "FAIL"
+                                            else STATUS_COLORS.get(st.status, "#000")))
         self._refreshing_table = False
         if scroll and 0 <= self.cur < n:
             self.table.scrollToItem(self.table.item(self.cur, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
@@ -1402,7 +1661,24 @@ class MainWindow(QMainWindow):
             self.bench_win.show()
             self.vsplit.setSizes([3000, 150])  # picture big, plots in a short strip below
 
-    def plot(self, res: SweepResult) -> None:
+    def _plot_limits(self, limits: list, f: list[float]) -> None:
+        for plot, item in self._limit_items:
+            plot.removeItem(item)
+        self._limit_items = []
+        for lim in limits:
+            plot = {"S21": self.p21, "S11": self.p11}.get(lim.quantity)
+            if plot is None:
+                continue  # VSWR has no plot
+            lo = f[0] if lim.lo is None else lim.lo / 1e9
+            hi = f[-1] if lim.hi is None else lim.hi / 1e9
+            item = pg.PlotDataItem([lo, hi], [lim.value] * 2,
+                                   pen=pg.mkPen("#ef4444", width=2, style=Qt.PenStyle.DashLine),
+                                   symbol=("t" if lim.upper else "t1") if lo == hi else None,
+                                   symbolBrush="#ef4444")
+            plot.addItem(item)
+            self._limit_items.append((plot, item))
+
+    def plot(self, res: SweepResult, limits: list) -> None:
         f = [d.freq / 1e9 for d in res.s21]
         if self.prev_res and len(self.prev_res.s21) == len(res.s21):
             self.c21_prev.setData(f, [db(d.z) for d in self.prev_res.s21])
@@ -1410,6 +1686,7 @@ class MainWindow(QMainWindow):
         else:
             self.c21_prev.setData([], [])
             self.c11_prev.setData([], [])
+        self._plot_limits(limits, f)
         self.c21.setData(f, [db(d.z) for d in res.s21])
         self.c11.setData(f, [db(d.z) for d in res.s11])
 
@@ -1430,7 +1707,7 @@ class MainWindow(QMainWindow):
         ev.accept()
 
 
-def main() -> int:
+def main(demo: bool = False) -> int:
     handlers: list[logging.Handler] = [
         logging.FileHandler(config_dir() / "sweeppilot.log", encoding="utf-8")]
     if sys.stderr:  # None under pythonw (desktop shortcut)
@@ -1443,7 +1720,7 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("SweepPilot")
     app.setOrganizationName("SweepPilot")
-    w = MainWindow()
+    w = MainWindow(demo=demo)
     w.show()
     return app.exec()
 

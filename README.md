@@ -39,6 +39,16 @@ USB hiccup can silently save a stale sweep.
   - File names that only appear in the prose are offered so they don't get lost.
   - Plain text works too: one file name per line, optionally followed by what to do.
   - No plan? Sweeps are saved as `sweep001`, `sweep002`, … or as a numbered series.
+- **Settings from the procedure.** A `Settings:` line or heading (range, points,
+  segments, averaging, `.cal` file) is offered when the plan is loaded.
+- **Pass/fail limits.** Add a *Limit* column with entries like
+  `S11 < -10 dB @ 2.4-2.5 GHz`. Each sweep is checked, and the result is spoken
+  with the worst value and its frequency. See [Limits](#limits).
+- **Guided calibration.** Say "calibrate" and SweepPilot asks for short, open,
+  load, isolation and through in turn. It saves a NanoVNA-Saver `.cal` file and
+  uses it. It notices when a standard was not swapped before the sweep.
+- **Run report.** `_report.html` in the data folder lists every step with its
+  readings, limit results and plots.
 - **Offline voice control** ([Vosk](https://alphacephei.com/vosk/)) that only
   knows the commands below, so bench chatter is ignored. Spoken prompts read the
   next step aloud; the mic is muted while the computer talks.
@@ -69,11 +79,23 @@ USB hiccup can silently save a stale sweep.
 | "go back", "back" | B | Previous step |
 | "repeat", "what's next" | | Read the current step aloud |
 | "status" | | "12 of 25 done" |
+| "result" | | Read out the last sweep: S11 minimum, -10 dB bandwidth, S21 maximum, limits |
+| "calibrate" | | Start the guided calibration |
 | "stop", "cancel" | Esc | Cancel the countdown or the running sweep |
 | "pause listening" / "resume listening" | | Ignore everything except "resume listening" |
 
 Click any row to jump there; double-click a file name or instruction to edit it.
 *Insert / Delete / ▲ ▼ / Mark pending* edit the plan.
+
+## Try it without a VNA
+
+```bash
+python -m sweeppilot --demo
+```
+
+This connects a simulated VNA with a bandpass filter attached. Load
+[`examples/filter-check.md`](examples/filter-check.md), calibrate and sweep.
+Demo files go to `Documents/SweepPilot demo`, and your settings are not changed.
 
 ## Install
 
@@ -110,6 +132,30 @@ python -m sweeppilot
    beeps, sweeps, saves `name.s2p` (or `.s1p`), beeps twice and reads the next step.
 5. At the end it tells you whether every step was saved.
 
+## Limits
+
+| Limit | Meaning |
+|---|---|
+| `S11 < -10 dB @ 2.4-2.5 GHz` | at or below -10 dB everywhere in the band |
+| `S21 > -3 dB @ 100 MHz` | at one frequency, interpolated between points |
+| `VSWR < 2` | over the whole sweep |
+| `S21 > -1 dB @ 433 MHz; S21 < -40 dB @ 0.8-1 GHz` | several limits |
+
+A sweep that fails is still saved, and the plan moves on; say "redo" to repeat it.
+If the sweep does not cover the whole band, the result is "not checked", never a
+pass. A limit that can't be read gives a warning when the plan is loaded.
+Limits checked without a calibration are marked as such.
+
+## Calibration
+
+Set the sweep range first, then press **Calibrate…** or say "calibrate". Each
+standard is measured with "sweep". "Back" repeats the previous one, "stop"
+cancels. "Skip" at isolation leaves out the leakage correction, and "skip" at
+through makes an S11-only calibration. Standards are treated as ideal, as in
+NanoVNA-Saver's default. The file is saved in the data folder.
+
+To make a report for an earlier run: `python -m sweeppilot --report <folder>`.
+
 ## Same measurements as NanoVNA-Saver
 
 `vendor/NanoVNASaver` is NanoVNA-Saver v0.7.3 (commit `e2785672`), byte-for-byte,
@@ -132,19 +178,23 @@ without hardware.
 
 ```bash
 python tests/test_plan.py     # procedure parsing and voice phrases (runs anywhere)
+python tests/test_measure.py  # limits, readings, settings in a procedure
 QT_QPA_PLATFORM=offscreen python tests/test_engine.py   # detection, sweeps, averaging, calibration, file output
 QT_QPA_PLATFORM=offscreen python tests/test_gui.py      # drives the real window through a 25-step plan
 QT_QPA_PLATFORM=offscreen python tests/test_images.py   # bench pictures follow the steps
+QT_QPA_PLATFORM=offscreen python tests/test_workflow.py # guided calibration against known error terms, limits, report, demo
 ```
 
 ## Project layout
 
 ```
 sweeppilot/   app.py (window), engine.py (NanoVNA-Saver wrapper), plan.py (procedure parser),
-              voice.py (offline commands), speech.py (spoken prompts and beeps)
+              measure.py (limits and readings), calibrate.py (guided calibration), report.py (HTML report),
+              voice.py (offline commands), speech.py (spoken prompts and beeps),
+              demo.py and simbench.py (simulated VNA)
 tests/        fake LiteVNA-64 and test suites
 vendor/       NanoVNA-Saver v0.7.3 engine (GPL-3.0)
-examples/     sample procedure
+examples/     sample procedures
 ```
 
 ## Troubleshooting
